@@ -39,7 +39,7 @@ static const int PIN_E32_M1 = 5;
 // Allow enough time for the E32 air-rate and the UNO node sensor loop.
 static const unsigned long NODE_REPLY_TIMEOUT_MS = 5000;
 static const unsigned long SENSOR_POLL_INTERVAL_MS = 8000;
-static const char* BACKEND_URL = "http://192.168.1.159:5144";
+static const char* BACKEND_URL = "http://172.20.10.3:5144";
 Preferences prefs;
 struct NodeRoute { String deviceId; String hardwareAddress; uint8_t loraAddress; String deviceType; };
 String backendUrl() { return prefs.getString("backendUrl", BACKEND_URL); }
@@ -198,19 +198,22 @@ bool applyOtaUpdate(const String& firmwareUrl, const String& expectedSha256, con
   if (status != HTTP_CODE_OK) { Serial.printf("OTA_DOWNLOAD_FAILED status=%d\n", status); http.end(); return false; }
   mbedtls_sha256_context sha;
   mbedtls_sha256_init(&sha); mbedtls_sha256_starts(&sha, 0);
+  const int downloadLength = http.getSize();
   uint8_t buffer[1024]; size_t total = 0; unsigned long lastData = millis();
   WiFiClient* stream = http.getStreamPtr();
-  while (http.connected() && millis() - lastData < 15000) {
+  while ((downloadLength <= 0 || total < (size_t)downloadLength) && millis() - lastData < 15000) {
     const int available = stream->available();
     if (available <= 0) { delay(10); continue; }
-    const size_t readCount = stream->readBytes(buffer, min((int)sizeof(buffer), available));
+    const size_t remaining = downloadLength > 0 ? (size_t)downloadLength - total : (size_t)available;
+    const size_t readCount = stream->readBytes(buffer, min(sizeof(buffer), min((size_t)available, remaining)));
     if (!readCount) break;
     mbedtls_sha256_update(&sha, buffer, readCount); total += readCount; lastData = millis();
   }
   uint8_t digest[32]; mbedtls_sha256_finish(&sha, digest); mbedtls_sha256_free(&sha); http.end();
   String actual; actual.reserve(64);
   for (uint8_t b : digest) { if (b < 16) actual += '0'; actual += String(b, HEX); }
-  if (!total || !actual.equalsIgnoreCase(expectedSha256)) {
+  if (!total || (downloadLength > 0 && total != (size_t)downloadLength) || !actual.equalsIgnoreCase(expectedSha256)) {
+    if (downloadLength > 0 && total != (size_t)downloadLength) Serial.printf("OTA_DOWNLOAD_TRUNCATED received=%u expected=%d\n", (unsigned)total, downloadLength);
     Serial.println("OTA_SHA256_MISMATCH");
     return false;
   }
@@ -224,7 +227,7 @@ bool applyOtaUpdate(const String& firmwareUrl, const String& expectedSha256, con
   Serial.printf("OTA_WRITE_SLOT_OK size=%u\n", (unsigned)updateSize);
   WiFiClient* writeStream = http.getStreamPtr();
   uint8_t writeBuffer[1024]; size_t written = 0; unsigned long lastWriteData = millis();
-  while (http.connected() && (contentLength <= 0 || written < (size_t)contentLength) && millis() - lastWriteData < 15000) {
+  while ((contentLength <= 0 || written < (size_t)contentLength) && millis() - lastWriteData < 15000) {
     const int available = writeStream->available();
     if (available <= 0) { delay(10); continue; }
     const size_t want = contentLength > 0 ? min((size_t)sizeof(writeBuffer), (size_t)contentLength - written) : min((size_t)sizeof(writeBuffer), (size_t)available);

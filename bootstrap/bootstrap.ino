@@ -37,8 +37,8 @@ unsigned long otaRetryAfter = 0;
 unsigned long lastConfigPoll = 0;
 unsigned long lastMqttAttempt = 0;
 // Backend address on the SmartFarm Wi-Fi LAN. Change only when deploying to another LAN.
-const char* BACKEND_URL = "http://192.168.1.159:5144";
-const char* BOOTSTRAP_FIRMWARE_VERSION = "1.1.1";
+const char* BACKEND_URL = "http://172.20.10.3:5144";
+const char* BOOTSTRAP_FIRMWARE_VERSION = "1.1.3";
 
 WiFiClient mqttWifiClient;
 PubSubClient mqtt(mqttWifiClient);
@@ -136,12 +136,13 @@ bool applyRuntimeUpdate(const String& url, const String& expected, const String&
   HTTPClient http; http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS); if (!http.begin(url)) { Serial.println("OTA_DOWNLOAD_FAILED:BEGIN"); return false; }
   const int code = http.GET(); if (code != HTTP_CODE_OK) { http.end(); return false; }
   Serial.print("OTA_DOWNLOAD_HEADERS status="); Serial.print(code); Serial.print(" bytes="); Serial.println(http.getSize());
+  const int downloadLength = http.getSize();
   WiFiClient* stream = http.getStreamPtr(); mbedtls_sha256_context hash; mbedtls_sha256_init(&hash); mbedtls_sha256_starts(&hash, 0);
   uint8_t buffer[1024]; size_t total = 0; unsigned long last = millis();
-  while (http.connected() && (millis() - last < 15000)) { size_t available = stream->available(); if (!available) { delay(10); continue; } size_t read = stream->readBytes(buffer, min(available, sizeof(buffer))); if (!read) continue; mbedtls_sha256_update(&hash, buffer, read); total += read; last = millis(); }
+  while ((downloadLength <= 0 || total < (size_t)downloadLength) && (millis() - last < 15000)) { size_t available = stream->available(); if (!available) { delay(10); continue; } size_t remaining = downloadLength > 0 ? (size_t)downloadLength - total : (size_t)available; size_t read = stream->readBytes(buffer, min(sizeof(buffer), min((size_t)available, remaining))); if (!read) break; mbedtls_sha256_update(&hash, buffer, read); total += read; last = millis(); }
   uint8_t digest[32]; mbedtls_sha256_finish(&hash, digest); mbedtls_sha256_free(&hash); http.end(); String actual; for (uint8_t b : digest) { if (b < 16) actual += '0'; actual += String(b, HEX); } actual.toUpperCase();
   Serial.print("OTA_DOWNLOAD_COMPLETE bytes="); Serial.print(total); Serial.print(" sha256="); Serial.println(actual);
-  if (!actual.equalsIgnoreCase(expected) || total == 0) { Serial.println("OTA_SHA256_MISMATCH"); return false; }
+  if (!actual.equalsIgnoreCase(expected) || total == 0 || (downloadLength > 0 && total != (size_t)downloadLength)) { if (downloadLength > 0 && total != (size_t)downloadLength) { Serial.print("OTA_DOWNLOAD_TRUNCATED received="); Serial.print(total); Serial.print(" expected="); Serial.println(downloadLength); } Serial.println("OTA_SHA256_MISMATCH"); return false; }
   Serial.println("OTA_SHA256_OK");
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS); if (!http.begin(url) || http.GET() != HTTP_CODE_OK) { Serial.println("OTA_DOWNLOAD_FAILED:WRITE"); http.end(); return false; }
   const int contentLength = http.getSize();
@@ -150,7 +151,7 @@ bool applyRuntimeUpdate(const String& url, const String& expected, const String&
   if (!Update.begin(updateSize)) { Serial.print("OTA_WRITE_FAILED:BEGIN error="); Serial.println(Update.errorString()); http.end(); return false; }
   WiFiClient* writeStream = http.getStreamPtr();
   uint8_t writeBuffer[1024]; size_t written = 0; unsigned long lastWriteData = millis();
-  while (http.connected() && (contentLength <= 0 || written < (size_t)contentLength) && millis() - lastWriteData < 15000) {
+  while ((contentLength <= 0 || written < (size_t)contentLength) && millis() - lastWriteData < 15000) {
     const int available = writeStream->available();
     if (available <= 0) { delay(10); continue; }
     const size_t want = contentLength > 0 ? min((size_t)sizeof(writeBuffer), (size_t)contentLength - written) : min((size_t)sizeof(writeBuffer), (size_t)available);
@@ -203,6 +204,7 @@ void reportOtaResult(const String& version, const char* result, const char* erro
 }
 
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
+  Serial.print("MQTT_MESSAGE topic="); Serial.print(topic); Serial.print(" bytes="); Serial.println(length);
   String raw; raw.reserve(length + 1);
   for (unsigned int i = 0; i < length; i++) raw += (char)payload[i];
   StaticJsonDocument<1024> doc;
@@ -228,16 +230,39 @@ void fetchRuntimeConfig() {
   if (WiFi.status() != WL_CONNECTED) return;
   HTTPClient http;
   const String url = backendUrl() + "/api/v1/gateway-runtime/config?macAddress=" + WiFi.macAddress();
-  if (!http.begin(url) || http.GET() != HTTP_CODE_OK) { http.end(); return; }
+  if (!http.begin(url)) { Serial.println("RUNTIME_CONFIG_FAILED:BEGIN"); return; }
+  const int status = http.GET();
+  if (status != HTTP_CODE_OK) {
+    Serial.print("RUNTIME_CONFIG_WAIT status="); Serial.println(status);
+    if (status == HTTP_CODE_NO_CONTENT && mqtt.connected()) {
+      mqtt.disconnect();
+      runtimeGatewayId = "";
+      runtimeMqttHost = "";
+      runtimeMqttClientId = "";
+      Serial.println("MQTT_DISCONNECTED_RUNTIME_CONFIG_MISSING");
+    }
+    http.end(); return;
+  }
   StaticJsonDocument<4096> doc;
-  if (!deserializeJson(doc, http.getString())) {
-    runtimeGatewayId = doc["gatewayId"] | "";
+  const DeserializationError parseError = deserializeJson(doc, http.getString());
+  if (!parseError) {
+    const String nextGatewayId = doc["gatewayId"] | "";
     runtimeMqttHost = doc["mqtt"]["host"] | "";
     if (runtimeMqttHost.isEmpty()) runtimeMqttHost = doc["mqttHost"] | "";
     runtimeMqttPort = doc["mqtt"]["port"] | 1883;
     if (doc["mqtt"]["port"].isNull()) runtimeMqttPort = doc["mqttPort"] | 1883;
-    runtimeMqttClientId = doc["mqtt"]["clientId"] | "";
-    if (runtimeMqttClientId.isEmpty()) runtimeMqttClientId = doc["mqttClientId"] | "";
+    const String nextMqttClientId = doc["mqtt"]["clientId"] | "";
+    const String resolvedMqttClientId = nextMqttClientId.isEmpty() ? String(doc["mqttClientId"] | "") : nextMqttClientId;
+    if (mqtt.connected() && (runtimeGatewayId != nextGatewayId || runtimeMqttClientId != resolvedMqttClientId)) {
+      mqtt.disconnect();
+      Serial.println("MQTT_RECONNECT_RUNTIME_CONFIG_CHANGED");
+    }
+    runtimeGatewayId = nextGatewayId;
+    runtimeMqttClientId = resolvedMqttClientId;
+    Serial.print("RUNTIME_CONFIG_OK gateway="); Serial.print(runtimeGatewayId);
+    Serial.print(" mqtt="); Serial.print(runtimeMqttHost); Serial.print(":"); Serial.println(runtimeMqttPort);
+  } else {
+    Serial.print("RUNTIME_CONFIG_FAILED:JSON "); Serial.println(parseError.c_str());
   }
   http.end();
 }
@@ -246,10 +271,13 @@ void connectMqtt() {
   if (WiFi.status() != WL_CONNECTED || runtimeMqttHost.isEmpty() || runtimeMqttClientId.isEmpty()) return;
   mqtt.setServer(runtimeMqttHost.c_str(), runtimeMqttPort);
   mqtt.setCallback(onMqttMessage);
+  // OTA payload chứa URL, SHA-256 và command ID; buffer mặc định 256 bytes
+  // không đủ nên ESP có thể kết nối MQTT nhưng bỏ qua toàn bộ lệnh OTA.
+  mqtt.setBufferSize(1024);
   if (mqtt.connect(runtimeMqttClientId.c_str())) {
     mqtt.subscribe(("smartfarm/gateways/" + runtimeGatewayId + "/commands").c_str());
     Serial.println("MQTT_CONNECTED");
-  } else Serial.printf("MQTT_FAILED rc=%d\n", mqtt.state());
+  } else Serial.printf("MQTT_FAILED rc=%d host=%s port=%u client=%s\n", mqtt.state(), runtimeMqttHost.c_str(), runtimeMqttPort, runtimeMqttClientId.c_str());
 }
 
 String provisioningPage(const String& message = "") {
