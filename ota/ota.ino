@@ -37,14 +37,66 @@ static const int PIN_E32_TX = 7;
 static const int PIN_E32_M0 = 4;
 static const int PIN_E32_M1 = 5;
 // Allow enough time for the E32 air-rate and the UNO node sensor loop.
-static const unsigned long NODE_REPLY_TIMEOUT_MS = 5000;
-static const unsigned long SENSOR_POLL_INTERVAL_MS = 8000;
-static const char* BACKEND_URL = "http://172.20.10.3:5144";
+static constexpr unsigned long MQTT_RECONNECT_INTERVAL_MS = 5000;
+static constexpr unsigned long OTA_IDLE_TIMEOUT_MS = 15000;
+static constexpr unsigned long E32_UART_BAUD = 9600;
+static constexpr uint8_t E32_GATEWAY_ADDRESS = 0x00;
+static constexpr uint8_t E32_SPED = 0x1A;
+static constexpr uint8_t E32_OPTION = 0xC4;
+static constexpr char NTP_PRIMARY[] = "pool.ntp.org";
+static constexpr char NTP_SECONDARY[] = "time.nist.gov";
 Preferences prefs;
 struct NodeRoute { String deviceId; String hardwareAddress; uint8_t loraAddress; String deviceType; };
-String backendUrl() { return prefs.getString("backendUrl", BACKEND_URL); }
-// Temporary recovery mode: use the known-good deployment config without
-// requiring CONFIG=... to be pasted through Serial Monitor.
+
+String backendUrl() {
+  String url = prefs.getString("backendUrl", "");
+  url.trim();
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  return url;
+}
+
+bool normalizeBackendUrl(String& url) {
+  url.trim();
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  const int schemeLength = url.startsWith("https://") ? 8 : url.startsWith("http://") ? 7 : 0;
+  if (!schemeLength || url.length() <= schemeLength) return false;
+  for (size_t i = schemeLength; i < url.length(); ++i) {
+    const unsigned char c = url[i];
+    if (c <= ' ' || c >= 127 || c == '?' || c == '#' || c == '\\' || c == '|' || c == '@') return false;
+  }
+  const int pathStart = url.indexOf('/', schemeLength);
+  const String authority = pathStart < 0 ? url.substring(schemeLength) : url.substring(schemeLength, pathStart);
+  const int portStart = authority.indexOf(':');
+  const String host = portStart < 0 ? authority : authority.substring(0, portStart);
+  if (host.isEmpty()) return false;
+  for (size_t i = 0; i < host.length(); ++i) {
+    const char c = host[i];
+    if (!isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '.') return false;
+  }
+  if (portStart < 0) return true;
+  const String port = authority.substring(portStart + 1);
+  if (port.isEmpty() || port.length() > 5) return false;
+  for (size_t i = 0; i < port.length(); ++i) if (!isdigit(port[i])) return false;
+  const long number = port.toInt();
+  return number >= 1 && number <= 65535;
+}
+
+void saveBackendCommand(String url) {
+  if (!normalizeBackendUrl(url)) { Serial.println("BACKEND_INVALID"); return; }
+  if (url != backendUrl() && !prefs.getString("bootstrapToken", "").isEmpty()) {
+    Serial.println("BACKEND_CHANGE_REQUIRES_ENROLL");
+    return;
+  }
+  if (!prefs.putString("backendUrl", url)) { Serial.println("BACKEND_SAVE_FAILED"); return; }
+  Serial.println("BACKEND_SAVED_RESTART_REQUIRED");
+}
+
+void printBackend() {
+  const String url = backendUrl();
+  if (url.isEmpty()) Serial.println("BACKEND_CONFIG_REQUIRED");
+  else Serial.printf("BACKEND=%s\n", url.c_str());
+}
+
 struct GatewayConfig {
   String gatewayId, gatewaySerial, farmId, zoneId, mqttHost, mqttClientId, fingerprint;
   uint16_t mqttPort = 1883;
@@ -54,10 +106,13 @@ struct GatewayConfig {
   int pollingIntervalSeconds = 60;
   int heartbeatIntervalSeconds = 15;
   int responseTimeoutMs = 3000;
+  int telemetryResponseTimeoutMs = 5000;
   int retryCount = 2;
   std::vector<NodeRoute> nodes;
 };
+bool parseRuntimeConfig(const String& raw, GatewayConfig& candidate);
 GatewayConfig config;
+const char* lastConfigRefresh = "NOT_ATTEMPTED";
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
 HardwareSerial e32Serial(1);
@@ -142,8 +197,10 @@ void reportOtaResult(const String& version, const char* result, const char* erro
     if (mqtt.publish(topic.c_str(), mqttPayload.c_str())) { Serial.print("OTA_RESULT_MQTT_REPORTED "); Serial.println(result); return; }
   }
   if (WiFi.status() != WL_CONNECTED || String(FIRMWARE_VERSION) == "dev") return;
+  const String backend = backendUrl();
+  if (backend.isEmpty()) { Serial.println("BACKEND_CONFIG_REQUIRED"); return; }
   HTTPClient http;
-  if (!http.begin(backendUrl() + "/api/v1/gateway-runtime/ota-result")) return;
+  if (!http.begin(backend + "/api/v1/gateway-runtime/ota-result")) return;
   http.addHeader("Content-Type", "application/json");
   StaticJsonDocument<384> doc;
   doc["macAddress"] = WiFi.macAddress();
@@ -201,7 +258,7 @@ bool applyOtaUpdate(const String& firmwareUrl, const String& expectedSha256, con
   const int downloadLength = http.getSize();
   uint8_t buffer[1024]; size_t total = 0; unsigned long lastData = millis();
   WiFiClient* stream = http.getStreamPtr();
-  while ((downloadLength <= 0 || total < (size_t)downloadLength) && millis() - lastData < 15000) {
+  while ((downloadLength <= 0 || total < (size_t)downloadLength) && millis() - lastData < OTA_IDLE_TIMEOUT_MS) {
     const int available = stream->available();
     if (available <= 0) { delay(10); continue; }
     const size_t remaining = downloadLength > 0 ? (size_t)downloadLength - total : (size_t)available;
@@ -227,7 +284,7 @@ bool applyOtaUpdate(const String& firmwareUrl, const String& expectedSha256, con
   Serial.printf("OTA_WRITE_SLOT_OK size=%u\n", (unsigned)updateSize);
   WiFiClient* writeStream = http.getStreamPtr();
   uint8_t writeBuffer[1024]; size_t written = 0; unsigned long lastWriteData = millis();
-  while ((contentLength <= 0 || written < (size_t)contentLength) && millis() - lastWriteData < 15000) {
+  while ((contentLength <= 0 || written < (size_t)contentLength) && millis() - lastWriteData < OTA_IDLE_TIMEOUT_MS) {
     const int available = writeStream->available();
     if (available <= 0) { delay(10); continue; }
     const size_t want = contentLength > 0 ? min((size_t)sizeof(writeBuffer), (size_t)contentLength - written) : min((size_t)sizeof(writeBuffer), (size_t)available);
@@ -449,13 +506,11 @@ bool checkAndConfigureE32() {
   Serial.printf("LORA_CONFIG_READ ADDH=0x%02X ADDL=0x%02X SPED=0x%02X CHANNEL=0x%02X OPTION=0x%02X\n",
                 response[1], response[2], response[3], response[4], response[5]);
   // Original firmware uses the Network ID as E32 ADDH.
-  // Configuration is provisioned once externally. Do not rewrite E32
-  // parameters during boot; this keeps the known-good radio state intact.
   // SPED: 0x1A = 9600 bps UART + 2.4 kbps Air rate
-  if (response[1] != LORA_NETWORK_ID || response[2] != 0x00 || response[3] != 0x1A ||
-      response[4] != LORA_CHANNEL || response[5] != 0xC4) {
-    Serial.println("LORA_CONFIG_WARNING: Config mismatch, writing SPED=0x1A (9600bps)...");
-    uint8_t writeCmd[6] = {0xC0, LORA_NETWORK_ID, 0x00, 0x1A, LORA_CHANNEL, 0xC4};
+  if (response[1] != LORA_NETWORK_ID || response[2] != E32_GATEWAY_ADDRESS || response[3] != E32_SPED ||
+      response[4] != LORA_CHANNEL || response[5] != E32_OPTION) {
+    Serial.println("LORA_CONFIG_WARNING: Config mismatch, applying board radio profile...");
+    uint8_t writeCmd[6] = {0xC0, LORA_NETWORK_ID, E32_GATEWAY_ADDRESS, E32_SPED, LORA_CHANNEL, E32_OPTION};
     e32Serial.write(writeCmd, sizeof(writeCmd));
     e32Serial.flush();
     delay(100);
@@ -482,27 +537,26 @@ bool validHex64(const String& value) {
   for (size_t i = 0; i < value.length(); i++) if (!isxdigit(value[i])) return false;
   return true;
 }
-bool loadConfig() {
-  String raw = prefs.getString("config", "");
-  if (raw.isEmpty()) return false;
+bool parseRuntimeConfig(const String& raw, GatewayConfig& candidate) {
   StaticJsonDocument<8192> doc;
-  if (deserializeJson(doc, raw)) return false;
-  config.gatewayId = doc["gatewayId"] | "";
-  config.gatewaySerial = doc["gatewaySerial"] | "";
-  config.farmId = doc["farmId"] | "";
-  config.zoneId = doc["zoneId"] | "";
-  config.mqttHost = doc["mqtt"]["host"] | "";
-  config.mqttPort = doc["mqtt"]["port"] | 1883;
-  config.mqttClientId = doc["mqtt"]["clientId"] | "";
-  config.fingerprint = doc["mqtt"]["fingerprint"] | "";
-  config.configVersion = doc["configVersion"] | 1;
-  config.telemetryIntervalSec = doc["telemetryIntervalSec"] | 60;
-  config.samplesPerInterval = doc["samplesPerInterval"] | 1;
-  config.pollingIntervalSeconds = doc["pollingIntervalSeconds"] | 60;
-  config.heartbeatIntervalSeconds = doc["heartbeatIntervalSeconds"] | 15;
-  config.responseTimeoutMs = doc["responseTimeoutMs"] | 3000;
-  config.retryCount = doc["retryCount"] | 2;
-  config.nodes.clear();
+  const DeserializationError error = deserializeJson(doc, raw);
+  if (error) { Serial.printf("CONFIG_ERR:JSON_%s\n", error.c_str()); return false; }
+  candidate.gatewayId = doc["gatewayId"] | "";
+  candidate.gatewaySerial = doc["gatewaySerial"] | "";
+  candidate.farmId = doc["farmId"] | "";
+  candidate.zoneId = doc["zoneId"] | "";
+  candidate.mqttHost = doc["mqtt"]["host"] | "";
+  candidate.mqttPort = doc["mqtt"]["port"] | candidate.mqttPort;
+  candidate.mqttClientId = doc["mqtt"]["clientId"] | "";
+  candidate.fingerprint = doc["mqtt"]["fingerprint"] | "";
+  candidate.configVersion = doc["configVersion"] | candidate.configVersion;
+  candidate.telemetryIntervalSec = doc["telemetryIntervalSec"] | candidate.telemetryIntervalSec;
+  candidate.samplesPerInterval = doc["samplesPerInterval"] | candidate.samplesPerInterval;
+  candidate.pollingIntervalSeconds = doc["pollingIntervalSeconds"] | candidate.pollingIntervalSeconds;
+  candidate.heartbeatIntervalSeconds = doc["heartbeatIntervalSeconds"] | candidate.heartbeatIntervalSeconds;
+  candidate.responseTimeoutMs = doc["responseTimeoutMs"] | candidate.responseTimeoutMs;
+  candidate.retryCount = doc["retryCount"] | candidate.retryCount;
+  candidate.telemetryResponseTimeoutMs = doc["telemetryResponseTimeoutMs"] | candidate.telemetryResponseTimeoutMs;
   for (JsonObject n : doc["nodes"].as<JsonArray>()) {
     NodeRoute route;
     // Backend firmware-config responses may contain either camelCase JSON
@@ -520,34 +574,41 @@ bool loadConfig() {
     route.loraAddress = lora.isNull() ? 0 : lora.as<uint8_t>();
     route.deviceType = n["deviceType"] | "SensorNode";
     if (route.deviceType == "SensorNode" && !n["DeviceType"].isNull()) route.deviceType = n["DeviceType"] | "SensorNode";
-    if (!route.deviceId.isEmpty() && route.loraAddress > 0) config.nodes.push_back(route);
+    if (!route.deviceId.isEmpty() && route.loraAddress > 0) candidate.nodes.push_back(route);
   }
-  return !config.gatewayId.isEmpty() && !config.zoneId.isEmpty() && !config.mqttHost.isEmpty() &&
-         !config.mqttClientId.isEmpty() && validHex64(config.fingerprint);
+  if (candidate.gatewayId.isEmpty() || candidate.zoneId.isEmpty() ||
+      candidate.mqttHost.isEmpty() || candidate.mqttClientId.isEmpty() ||
+      !validHex64(candidate.fingerprint)) {
+    Serial.println("CONFIG_ERR:IDENTITY_OR_MQTT");
+    return false;
+  }
+  return true;
 }
+
+bool loadConfig() {
+  const String raw = prefs.getString("config", "");
+  GatewayConfig candidate;
+  if (raw.isEmpty() || !parseRuntimeConfig(raw, candidate)) return false;
+  candidate.telemetryResponseTimeoutMs = constrain(candidate.telemetryResponseTimeoutMs, 500, 10000);
+  config = std::move(candidate);
+  return true;
+}
+
 bool saveConfig(const String& raw) {
-  StaticJsonDocument<8192> doc;
-  DeserializationError parseError = deserializeJson(doc, raw);
-  if (parseError) { Serial.printf("CONFIG_ERR:JSON_%s\n", parseError.c_str()); return false; }
-  const String gatewayId = doc["gatewayId"] | "";
-  const String zoneId = doc["zoneId"] | "";
-  const String clientId = doc["mqtt"]["clientId"] | "";
-  if (gatewayId.isEmpty()) { Serial.println("CONFIG_ERR:MISSING_GATEWAY_ID"); return false; }
-  if (zoneId.isEmpty()) { Serial.println("CONFIG_ERR:MISSING_ZONE_ID"); return false; }
-  if (clientId.isEmpty()) { Serial.println("CONFIG_ERR:MISSING_MQTT_CLIENT_ID"); return false; }
-  const int configVersion = doc["configVersion"] | 1;
-  if (configVersion < 1) { Serial.println("CONFIG_ERR:INVALID_CONFIG_VERSION"); return false; }
-  const int pollingInterval = doc["pollingIntervalSeconds"] | 60;
-  const int heartbeatInterval = doc["heartbeatIntervalSeconds"] | 15;
-  const int responseTimeout = doc["responseTimeoutMs"] | 3000;
-  const int retryCount = doc["retryCount"] | 2;
-  if (pollingInterval < 10 || heartbeatInterval < 5 || responseTimeout < 500 || retryCount < 0 || retryCount > 5) {
-    Serial.println("CONFIG_ERR:RUNTIME_LIMITS"); return false;
+  GatewayConfig candidate;
+  if (!parseRuntimeConfig(raw, candidate)) return false;
+  if (candidate.configVersion < 1 || candidate.pollingIntervalSeconds < 10 ||
+      candidate.heartbeatIntervalSeconds < 5 || candidate.responseTimeoutMs < 500 ||
+      candidate.telemetryResponseTimeoutMs < 500 || candidate.telemetryResponseTimeoutMs > 10000 ||
+      candidate.retryCount < 0 || candidate.retryCount > 5) {
+    Serial.println("CONFIG_ERR:RUNTIME_LIMITS");
+    return false;
   }
-  const String fingerprint = doc["mqtt"]["fingerprint"] | "";
-  if (!validHex64(fingerprint)) { Serial.printf("CONFIG_ERR:FINGERPRINT_LENGTH_%u\n", (unsigned)fingerprint.length()); return false; }
-  prefs.putString("config", raw);
-  if (!loadConfig()) { Serial.println("CONFIG_ERR:RELOAD_FAILED"); return false; }
+  if (!prefs.putString("config", raw)) {
+    Serial.println("CONFIG_ERR:SAVE_FAILED");
+    return false;
+  }
+  config = std::move(candidate);
   return true;
 }
 void clearConfig() {
@@ -575,24 +636,24 @@ bool saveEnrollmentCommand(const String& command) {
   String backendUrl = command.substring(7, first);
   String enrollmentId = command.substring(first + 1, second);
   String token = command.substring(second + 1);
-  backendUrl.trim(); enrollmentId.trim(); token.trim();
-  if (backendUrl.isEmpty() || enrollmentId.isEmpty() || token.isEmpty()) return false;
-  prefs.putString("backendUrl", backendUrl);
+  enrollmentId.trim(); token.trim();
+  if (!normalizeBackendUrl(backendUrl) || enrollmentId.isEmpty() || token.isEmpty()) return false;
+  if (!prefs.putString("backendUrl", backendUrl)) return false;
   prefs.putString("enrollmentId", enrollmentId);
   prefs.putString("bootstrapToken", token);
   return true;
 }
 bool verifyEnrollmentHandshake() {
   if (WiFi.status() != WL_CONNECTED) return false;
-  String backendUrl = prefs.getString("backendUrl", "");
+  const String backend = backendUrl();
   String enrollmentId = prefs.getString("enrollmentId", "");
   String token = prefs.getString("bootstrapToken", "");
-  if (backendUrl.isEmpty() || enrollmentId.isEmpty() || token.isEmpty()) {
+  if (backend.isEmpty() || enrollmentId.isEmpty() || token.isEmpty()) {
     Serial.println("ENROLLMENT_CONFIG_REQUIRED");
     return false;
   }
   HTTPClient http;
-  String url = backendUrl + "/api/v1/gateway-enrollment/" + enrollmentId + "/handshake";
+  String url = backend + "/api/v1/gateway-enrollment/" + enrollmentId + "/handshake";
   if (!http.begin(url)) { Serial.println("ENROLLMENT_HTTP_INIT_FAILED"); return false; }
   http.addHeader("Content-Type", "application/json");
   StaticJsonDocument<512> doc;
@@ -615,6 +676,15 @@ bool verifyEnrollmentHandshake() {
 void printConfigStatus() {
   Serial.printf("CONFIG %s | gatewayId=%s | zoneId=%s | nodes=%u\n", config.gatewayId.isEmpty() ? "MISSING" : "VALID", config.gatewayId.c_str(), config.zoneId.c_str(), (unsigned)config.nodes.size());
 }
+void printStatus() {
+  Serial.printf("VERSION=%s MAC=%s WIFI=%s BACKEND=%s MQTT=%s CONFIG_VERSION=%d REFRESH=%s\n",
+                FIRMWARE_VERSION, WiFi.macAddress().c_str(),
+                WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED",
+                backendUrl().isEmpty() ? "MISSING" : "CONFIGURED",
+                mqtt.connected() ? "CONNECTED" : "DISCONNECTED", config.configVersion, lastConfigRefresh);
+  printConfigStatus();
+}
+
 void connectWiFi() {
   // Wi-Fi credentials remain local device settings and are intentionally not part of the backend export.
   String ssid = prefs.getString("wifiSsid", "");
@@ -624,21 +694,43 @@ void connectWiFi() {
   for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) delay(250);
   Serial.println(WiFi.status() == WL_CONNECTED ? "WIFI_CONNECTED" : "WIFI_FAILED");
 }
-void fetchRuntimeConfig() {
-  // Always refresh the authoritative Gateway identity before MQTT connect.
-  // The backend may have re-activated the hardware and issued a new
-  // mqttClientId; keeping an old NVS config causes MQTT CONNACK rc=5.
-  if (WiFi.status() != WL_CONNECTED) return;
+bool fetchRuntimeConfig() {
+  const String backend = backendUrl();
+  if (backend.isEmpty()) {
+    lastConfigRefresh = "BACKEND_CONFIG_REQUIRED";
+    Serial.println(lastConfigRefresh);
+    return false;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    lastConfigRefresh = "WIFI_DISCONNECTED";
+    Serial.println("CONFIG_FETCH_FAILED:WIFI_DISCONNECTED");
+    return false;
+  }
   Serial.println("CONFIG_FETCH_START");
   HTTPClient http;
-  String url = backendUrl() + "/api/v1/gateway-runtime/config?macAddress=" + WiFi.macAddress();
-  if (!http.begin(url)) { Serial.println("CONFIG_FETCH_FAILED:BEGIN"); return; }
-  int status = http.GET();
-  if (status != HTTP_CODE_OK) { Serial.printf("CONFIG_FETCH_FAILED status=%d\n", status); http.end(); return; }
-  String raw = http.getString();
+  const String url = backend + "/api/v1/gateway-runtime/config?macAddress=" + WiFi.macAddress();
+  if (!http.begin(url)) {
+    lastConfigRefresh = "HTTP_INIT_FAILED";
+    Serial.println("CONFIG_FETCH_FAILED:BEGIN");
+    return false;
+  }
+  const int status = http.GET();
+  if (status != HTTP_CODE_OK) {
+    lastConfigRefresh = "HTTP_FAILED";
+    Serial.printf("CONFIG_FETCH_FAILED status=%d\n", status);
+    http.end();
+    return false;
+  }
+  const String raw = http.getString();
   http.end();
-  if (saveConfig(raw)) Serial.println("CONFIG_APPLIED_SOURCE=BACKEND");
-  else Serial.println("CONFIG_FETCH_FAILED:INVALID");
+  if (!saveConfig(raw)) {
+    lastConfigRefresh = "CONFIG_REJECTED";
+    Serial.println("CONFIG_FETCH_FAILED:INVALID");
+    return false;
+  }
+  lastConfigRefresh = "OK";
+  Serial.println("CONFIG_APPLIED_SOURCE=BACKEND");
+  return true;
 }
 void connectMqtt() {
   if (WiFi.status() != WL_CONNECTED || config.mqttHost.isEmpty()) return;
@@ -704,7 +796,7 @@ void pollNode(const NodeRoute& node) {
   // Preserve unsolicited node heartbeats for the receive parser.
   sendE32Frame(node.loraAddress, request, sizeof(request));
   uint8_t buffer[80] = {}; uint8_t length = 0; unsigned long start = millis();
-  while (millis() - start < NODE_REPLY_TIMEOUT_MS) {
+  while (millis() - start < static_cast<unsigned long>(config.telemetryResponseTimeoutMs)) {
     while (e32Serial.available() && length < sizeof(buffer)) {
       uint8_t byteIn = e32Serial.read();
       Serial.printf("[GW_RX_RAW] 0x%02X\n", byteIn);
@@ -745,16 +837,16 @@ void setup() {
   digitalWrite(PIN_E32_M0, LOW);
   digitalWrite(PIN_E32_M1, LOW);
   delay(100);
-  e32Serial.begin(9600, SERIAL_8N1, PIN_E32_RX, PIN_E32_TX);
+  e32Serial.begin(E32_UART_BAUD, SERIAL_8N1, PIN_E32_RX, PIN_E32_TX);
   checkAndConfigureE32();
   if (loadConfig()) printConfigStatus(); else Serial.println("CONFIG_REQUIRED");
   connectWiFi();
-  fetchRuntimeConfig();
   if (WiFi.status() == WL_CONNECTED) {
-    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    configTime(0, 0, NTP_PRIMARY, NTP_SECONDARY);
     Serial.println("NTP_SYNC_REQUESTED");
-    verifyEnrollmentHandshake();
+    if (!prefs.getString("bootstrapToken", "").isEmpty()) verifyEnrollmentHandshake();
   }
+  fetchRuntimeConfig();
   connectMqtt();
   if (prefs.getBool("otaRollbackReport", false) && WiFi.status() == WL_CONNECTED) {
     reportOtaResult(prefs.getString("otaRollbackVersion", "unknown"), "RolledBack", "OTA_BOOT_FAILED", "New firmware failed health-check and previous firmware was restored", prefs.getString("pendingOtaCommandId", ""));
@@ -774,7 +866,27 @@ void loop() {
           Serial.println("WIFI|SSID|PASSWORD");
           Serial.println("CONFIG=<one-line JSON from SmartFarm>");
           Serial.println("ENROLL|BACKEND_URL|ENROLLMENT_ID|BOOTSTRAP_TOKEN");
-          Serial.println("CONFIG_CLEAR");
+          Serial.println("CONFIG_CLEAR / CONFIG_REFRESH");
+          Serial.println("BACKEND|BASE_URL (restart required) / BACKEND?");
+          Serial.println("STATUS / HELP");
+        } else if (serialLine == "STATUS") {
+          printStatus();
+        } else if (serialLine == "BACKEND?") {
+          printBackend();
+        } else if (serialLine.startsWith("BACKEND|")) {
+          saveBackendCommand(serialLine.substring(8));
+        } else if (serialLine == "CONFIG_REFRESH") {
+          const String previousHost = config.mqttHost;
+          const String previousClientId = config.mqttClientId;
+          const String previousGatewayId = config.gatewayId;
+          const uint16_t previousPort = config.mqttPort;
+          if (fetchRuntimeConfig()) {
+            if (previousHost != config.mqttHost || previousPort != config.mqttPort ||
+                previousClientId != config.mqttClientId || previousGatewayId != config.gatewayId) {
+              mqtt.disconnect();
+            }
+            if (!mqtt.connected()) connectMqtt();
+          }
         } else if (serialLine == "CONFIG_CLEAR") {
           clearConfig();
         } else if (saveWifiCommand(serialLine)) {
@@ -806,7 +918,7 @@ void loop() {
     }
     else serialLine += c;
   }
-  if (!mqtt.connected() && millis() - lastMqttAttempt >= 5000) {
+  if (!mqtt.connected() && millis() - lastMqttAttempt >= MQTT_RECONNECT_INTERVAL_MS) {
     lastMqttAttempt = millis();
     connectMqtt();
   }

@@ -12,6 +12,8 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      ESP32_FQBN: esp32:esp32:esp32c3:CDCOnBoot=cdc,FlashMode=dio,FlashFreq=40,FlashSize=4M
     steps:
       - uses: actions/checkout@v4
       - uses: arduino/setup-arduino-cli@v2
@@ -23,30 +25,24 @@ jobs:
           # and matches the 3.3.12 core used to flash the gateway Bootstrap.
           arduino-cli core install esp32:esp32@3.3.12 arduino:avr
           arduino-cli lib install PubSubClient ArduinoJson "DHT sensor library" "Adafruit Unified Sensor"
-      - name: Inject release version into runtime firmware
+      - name: Inject release version into ESP32 firmware
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          printf '#define SMARTFARM_FIRMWARE_VERSION "%s"\n' "$VERSION" > ota/version.h
+          for sketch in bootstrap ota; do
+            printf '#define SMARTFARM_FIRMWARE_VERSION "%s"\n' "$VERSION" > "$sketch/version.h"
+          done
       - name: Compile ESP32 bootstrap
         run: |
-          arduino-cli compile --fqbn esp32:esp32:esp32c3 \
-            --build-property build.cdc_on_boot=1 \
-            --build-property build.flash_mode=dio \
-            --build-property build.flash_freq=40m \
-            --build-property build.flash_size=4MB \
-            --build-property build.boot=dio \
+          arduino-cli compile --fqbn "$ESP32_FQBN" \
             --build-property build.partitions=partitions.csv \
             --output-dir build/bootstrap bootstrap
       - name: Compile ESP32 OTA runtime
         run: |
-          arduino-cli compile --fqbn esp32:esp32:esp32c3 \
-            --build-property build.cdc_on_boot=1 \
-            --build-property build.flash_mode=dio \
-            --build-property build.flash_freq=40m \
-            --build-property build.flash_size=4MB \
-            --build-property build.boot=dio \
+          arduino-cli compile --fqbn "$ESP32_FQBN" \
             --build-property build.partitions=partitions.csv \
             --output-dir build/ota ota
+      - name: Verify ESP32 partition layouts match
+        run: cmp build/bootstrap/bootstrap.ino.partitions.bin build/ota/ota.ino.partitions.bin
       - name: Compile Arduino Nano Node
         run: |
           arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328old \

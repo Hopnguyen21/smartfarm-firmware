@@ -8,9 +8,11 @@
  * Serial commands at 115200:
  *   WIFI|SSID|PASSWORD
  *   ENROLL|BACKEND_URL|ENROLLMENT_ID|BOOTSTRAP_TOKEN
+ *   BACKEND|BASE_URL / BACKEND?
+ *   START_ENROLL / ENROLL_VERIFY
  *   RESET_WIFI
  *   RESET_ENROLLMENT
- *   STATUS
+ *   STATUS / HELP
  */
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -36,9 +38,19 @@ uint8_t otaApplyFailures = 0;
 unsigned long otaRetryAfter = 0;
 unsigned long lastConfigPoll = 0;
 unsigned long lastMqttAttempt = 0;
-// Backend address on the SmartFarm Wi-Fi LAN. Change only when deploying to another LAN.
-const char* BACKEND_URL = "http://172.20.10.3:5144";
-const char* BOOTSTRAP_FIRMWARE_VERSION = "1.1.3";
+#if __has_include("version.h")
+#include "version.h"
+#endif
+#ifndef SMARTFARM_FIRMWARE_VERSION
+#define SMARTFARM_FIRMWARE_VERSION "1.1.4"
+#endif
+const char* BOOTSTRAP_FIRMWARE_VERSION = SMARTFARM_FIRMWARE_VERSION;
+constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 20000;
+constexpr unsigned long CONFIG_POLL_INTERVAL_MS = 10000;
+constexpr unsigned long MQTT_RECONNECT_INTERVAL_MS = 5000;
+constexpr unsigned long ENROLLMENT_RETRY_INTERVAL_MS = 10000;
+constexpr unsigned long OTA_IDLE_TIMEOUT_MS = 15000;
+constexpr unsigned long OTA_RETRY_DELAYS_MS[] = {10000, 30000, 120000};
 
 WiFiClient mqttWifiClient;
 PubSubClient mqtt(mqttWifiClient);
@@ -46,9 +58,76 @@ String runtimeGatewayId, runtimeMqttHost, runtimeMqttClientId;
 uint16_t runtimeMqttPort = 1883;
 String activeOtaCommandId;
 
+
 String backendUrl() {
-  return preferences.getString("backendUrl", BACKEND_URL);
+  String url = preferences.getString("backendUrl", "");
+  url.trim();
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  return url;
 }
+
+bool normalizeBackendUrl(String& url) {
+  url.trim();
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  const int schemeLength = url.startsWith("https://") ? 8 : url.startsWith("http://") ? 7 : 0;
+  if (!schemeLength || url.length() <= schemeLength) return false;
+  for (size_t i = schemeLength; i < url.length(); ++i) {
+    const unsigned char c = url[i];
+    if (c <= ' ' || c >= 127 || c == '?' || c == '#' || c == '\\' || c == '|' || c == '@') return false;
+  }
+  const int pathStart = url.indexOf('/', schemeLength);
+  const String authority = pathStart < 0 ? url.substring(schemeLength) : url.substring(schemeLength, pathStart);
+  const int portStart = authority.indexOf(':');
+  const String host = portStart < 0 ? authority : authority.substring(0, portStart);
+  if (host.isEmpty()) return false;
+  for (size_t i = 0; i < host.length(); ++i) {
+    const char c = host[i];
+    if (!isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '.') return false;
+  }
+  if (portStart < 0) return true;
+  const String port = authority.substring(portStart + 1);
+  if (port.isEmpty() || port.length() > 5) return false;
+  for (size_t i = 0; i < port.length(); ++i) if (!isdigit(port[i])) return false;
+  const long number = port.toInt();
+  return number >= 1 && number <= 65535;
+}
+
+void saveBackendCommand(String url) {
+  if (!normalizeBackendUrl(url)) { Serial.println("BACKEND_INVALID"); return; }
+  if (url != backendUrl() && !preferences.getString("bootstrapToken", "").isEmpty()) {
+    Serial.println("BACKEND_CHANGE_REQUIRES_ENROLL");
+    return;
+  }
+  if (!preferences.putString("backendUrl", url)) { Serial.println("BACKEND_SAVE_FAILED"); return; }
+  Serial.println("BACKEND_SAVED");
+}
+
+void printBackend() {
+  const String url = backendUrl();
+  if (url.isEmpty()) Serial.println("BACKEND_CONFIG_REQUIRED");
+  else Serial.printf("BACKEND=%s\n", url.c_str());
+}
+
+void printStatus() {
+  Serial.printf("VERSION=%s MAC=%s CHIP=%s WIFI=%s BACKEND=%s ENROLLED=%s MQTT=%s\n",
+                BOOTSTRAP_FIRMWARE_VERSION, WiFi.macAddress().c_str(), chipId().c_str(),
+                WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED",
+                backendUrl().isEmpty() ? "MISSING" : "CONFIGURED",
+                preferences.getBool("enrolled", false) ? "YES" : "NO",
+                mqtt.connected() ? "CONNECTED" : "DISCONNECTED");
+}
+
+void printHelp() {
+  Serial.println("WIFI|SSID|PASSWORD (restart required)");
+  Serial.println("BACKEND|BASE_URL");
+  Serial.println("BACKEND?");
+  Serial.println("ENROLL|BACKEND_URL|ENROLLMENT_ID|BOOTSTRAP_TOKEN");
+  Serial.println("START_ENROLL (automatic) / ENROLL_VERIFY (token)");
+  Serial.println("STATUS / HELP");
+  Serial.println("RESET_WIFI (clears Wi-Fi and restarts)");
+  Serial.println("RESET_ENROLLMENT (clears enrollment, backend and Wi-Fi, then restarts)");
+}
+
 
 String chipId() { return String((uint32_t)ESP.getEfuseMac(), HEX); }
 
@@ -85,10 +164,13 @@ void saveEnrollment(const String& command) {
   const int first = command.indexOf('|', 7);
   const int second = command.indexOf('|', first + 1);
   if (first <= 7 || second <= first + 1 || second >= (int)command.length() - 1) { Serial.println("ENROLL_INVALID"); return; }
-  preferences.putString("backendUrl", command.substring(7, first));
+  String url = command.substring(7, first);
+  if (!normalizeBackendUrl(url)) { Serial.println("BACKEND_INVALID"); return; }
+  if (!preferences.putString("backendUrl", url)) { Serial.println("BACKEND_SAVE_FAILED"); return; }
   preferences.putString("enrollmentId", command.substring(first + 1, second));
   preferences.putString("bootstrapToken", command.substring(second + 1));
-  Serial.println("ENROLLMENT_SAVED_RESTART_REQUIRED");
+  enrollmentSyncComplete = false;
+  Serial.println("ENROLLMENT_SAVED");
 }
 
 void resetWifi() {
@@ -114,9 +196,11 @@ void resetEnrollment() {
 
 void autoEnroll() {
   if (WiFi.status() != WL_CONNECTED) { Serial.println("ENROLLMENT_REQUIRES_WIFI"); return; }
+  const String backend = backendUrl();
+  if (backend.isEmpty()) { Serial.println("BACKEND_CONFIG_REQUIRED"); return; }
   Serial.println("ENROLLMENT_START source=automatic");
   HTTPClient http;
-  const String endpoint = backendUrl() + "/api/v1/gateway-enrollment/auto";
+  const String endpoint = backend + "/api/v1/gateway-enrollment/auto";
   if (!http.begin(endpoint)) { Serial.println("ENROLLMENT_BACKEND_UNAVAILABLE"); return; }
   http.addHeader("Content-Type", "application/json");
   StaticJsonDocument<384> document;
@@ -139,7 +223,7 @@ bool applyRuntimeUpdate(const String& url, const String& expected, const String&
   const int downloadLength = http.getSize();
   WiFiClient* stream = http.getStreamPtr(); mbedtls_sha256_context hash; mbedtls_sha256_init(&hash); mbedtls_sha256_starts(&hash, 0);
   uint8_t buffer[1024]; size_t total = 0; unsigned long last = millis();
-  while ((downloadLength <= 0 || total < (size_t)downloadLength) && (millis() - last < 15000)) { size_t available = stream->available(); if (!available) { delay(10); continue; } size_t remaining = downloadLength > 0 ? (size_t)downloadLength - total : (size_t)available; size_t read = stream->readBytes(buffer, min(sizeof(buffer), min((size_t)available, remaining))); if (!read) break; mbedtls_sha256_update(&hash, buffer, read); total += read; last = millis(); }
+  while ((downloadLength <= 0 || total < (size_t)downloadLength) && (millis() - last < OTA_IDLE_TIMEOUT_MS)) { size_t available = stream->available(); if (!available) { delay(10); continue; } size_t remaining = downloadLength > 0 ? (size_t)downloadLength - total : (size_t)available; size_t read = stream->readBytes(buffer, min(sizeof(buffer), min((size_t)available, remaining))); if (!read) break; mbedtls_sha256_update(&hash, buffer, read); total += read; last = millis(); }
   uint8_t digest[32]; mbedtls_sha256_finish(&hash, digest); mbedtls_sha256_free(&hash); http.end(); String actual; for (uint8_t b : digest) { if (b < 16) actual += '0'; actual += String(b, HEX); } actual.toUpperCase();
   Serial.print("OTA_DOWNLOAD_COMPLETE bytes="); Serial.print(total); Serial.print(" sha256="); Serial.println(actual);
   if (!actual.equalsIgnoreCase(expected) || total == 0 || (downloadLength > 0 && total != (size_t)downloadLength)) { if (downloadLength > 0 && total != (size_t)downloadLength) { Serial.print("OTA_DOWNLOAD_TRUNCATED received="); Serial.print(total); Serial.print(" expected="); Serial.println(downloadLength); } Serial.println("OTA_SHA256_MISMATCH"); return false; }
@@ -151,7 +235,7 @@ bool applyRuntimeUpdate(const String& url, const String& expected, const String&
   if (!Update.begin(updateSize)) { Serial.print("OTA_WRITE_FAILED:BEGIN error="); Serial.println(Update.errorString()); http.end(); return false; }
   WiFiClient* writeStream = http.getStreamPtr();
   uint8_t writeBuffer[1024]; size_t written = 0; unsigned long lastWriteData = millis();
-  while ((contentLength <= 0 || written < (size_t)contentLength) && millis() - lastWriteData < 15000) {
+  while ((contentLength <= 0 || written < (size_t)contentLength) && millis() - lastWriteData < OTA_IDLE_TIMEOUT_MS) {
     const int available = writeStream->available();
     if (available <= 0) { delay(10); continue; }
     const size_t want = contentLength > 0 ? min((size_t)sizeof(writeBuffer), (size_t)contentLength - written) : min((size_t)sizeof(writeBuffer), (size_t)available);
@@ -172,6 +256,7 @@ bool applyRuntimeUpdate(const String& url, const String& expected, const String&
   http.end();
   Serial.print("OTA_WRITE_COMPLETE written="); Serial.print(written); Serial.print(" expected="); Serial.println(contentLength);
   if (ok) {
+    preferences.putString("lastOtaCommand", activeOtaCommandId);
     preferences.putString("pendingRuntimeVersion", version);
     preferences.putString("pendingOtaCommandId", activeOtaCommandId);
     preferences.putBool("otaPending", true);
@@ -216,20 +301,26 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   const String sha = doc["artifactSha256"] | "";
   if (commandId.isEmpty() || version.isEmpty() || firmwareUrl.isEmpty() || sha.length() != 64) return;
   if (preferences.getString("lastOtaCommand", "") == commandId) return;
-  preferences.putString("lastOtaCommand", commandId);
+  if (otaApplyFailures && static_cast<int32_t>(millis() - otaRetryAfter) < 0) {
+    activeOtaCommandId = commandId;
+    reportOtaResult(version, "Failed", "OTA_RETRY_BACKOFF", "Retry after the cooldown");
+    return;
+  }
   activeOtaCommandId = commandId;
   reportOtaResult(version, "Started");
   if (!applyRuntimeUpdate(firmwareUrl, sha, version)) {
     reportOtaResult(version, "Failed", "OTA_APPLY_FAILED", "Firmware download, checksum or flash failed");
     otaApplyFailures = min<uint8_t>(otaApplyFailures + 1, 3);
-    otaRetryAfter = millis() + (otaApplyFailures == 1 ? 10000UL : otaApplyFailures == 2 ? 30000UL : 120000UL);
+    otaRetryAfter = millis() + OTA_RETRY_DELAYS_MS[otaApplyFailures - 1];
   } else otaApplyFailures = 0;
 }
 
 void fetchRuntimeConfig() {
   if (WiFi.status() != WL_CONNECTED) return;
   HTTPClient http;
-  const String url = backendUrl() + "/api/v1/gateway-runtime/config?macAddress=" + WiFi.macAddress();
+  const String backend = backendUrl();
+  if (backend.isEmpty()) return;
+  const String url = backend + "/api/v1/gateway-runtime/config?macAddress=" + WiFi.macAddress();
   if (!http.begin(url)) { Serial.println("RUNTIME_CONFIG_FAILED:BEGIN"); return; }
   const int status = http.GET();
   if (status != HTTP_CODE_OK) {
@@ -247,16 +338,21 @@ void fetchRuntimeConfig() {
   const DeserializationError parseError = deserializeJson(doc, http.getString());
   if (!parseError) {
     const String nextGatewayId = doc["gatewayId"] | "";
-    runtimeMqttHost = doc["mqtt"]["host"] | "";
-    if (runtimeMqttHost.isEmpty()) runtimeMqttHost = doc["mqttHost"] | "";
-    runtimeMqttPort = doc["mqtt"]["port"] | 1883;
-    if (doc["mqtt"]["port"].isNull()) runtimeMqttPort = doc["mqttPort"] | 1883;
+    String nextMqttHost = doc["mqtt"]["host"] | "";
+    if (nextMqttHost.isEmpty()) nextMqttHost = doc["mqttHost"] | "";
+    const uint16_t defaultMqttPort = 1883;
+    const uint16_t nextMqttPort = doc["mqtt"]["port"].isNull()
+        ? (doc["mqttPort"] | defaultMqttPort)
+        : (doc["mqtt"]["port"] | defaultMqttPort);
     const String nextMqttClientId = doc["mqtt"]["clientId"] | "";
     const String resolvedMqttClientId = nextMqttClientId.isEmpty() ? String(doc["mqttClientId"] | "") : nextMqttClientId;
-    if (mqtt.connected() && (runtimeGatewayId != nextGatewayId || runtimeMqttClientId != resolvedMqttClientId)) {
+    if (mqtt.connected() && (runtimeGatewayId != nextGatewayId || runtimeMqttClientId != resolvedMqttClientId ||
+                             runtimeMqttHost != nextMqttHost || runtimeMqttPort != nextMqttPort)) {
       mqtt.disconnect();
       Serial.println("MQTT_RECONNECT_RUNTIME_CONFIG_CHANGED");
     }
+    runtimeMqttHost = nextMqttHost;
+    runtimeMqttPort = nextMqttPort;
     runtimeGatewayId = nextGatewayId;
     runtimeMqttClientId = resolvedMqttClientId;
     Serial.print("RUNTIME_CONFIG_OK gateway="); Serial.print(runtimeGatewayId);
@@ -309,7 +405,9 @@ void startProvisioningPortal() {
   provisioningServer.on("/enroll", HTTP_POST, []() {
     if (WiFi.status() != WL_CONNECTED) { provisioningServer.send(409, "text/html; charset=utf-8", provisioningPage("ESP32 chưa kết nối Wi-Fi.")); return; }
     HTTPClient http;
-    if (!http.begin(backendUrl() + "/api/v1/gateway-enrollment/auto")) { provisioningServer.send(500, "text/html; charset=utf-8", provisioningPage("Không mở được Backend.")); return; }
+    const String backend = backendUrl();
+    if (backend.isEmpty()) { provisioningServer.send(409, "text/html; charset=utf-8", provisioningPage("Nhập URL Backend qua Serial.")); return; }
+    if (!http.begin(backend + "/api/v1/gateway-enrollment/auto")) { provisioningServer.send(500, "text/html; charset=utf-8", provisioningPage("Không mở được Backend.")); return; }
     http.addHeader("Content-Type", "application/json");
     StaticJsonDocument<384> document;
     document["macAddress"] = WiFi.macAddress();
@@ -326,11 +424,12 @@ void startProvisioningPortal() {
   });
   provisioningServer.begin();
   Serial.print("PROVISIONING_AP="); Serial.println(apName);
-  Serial.println("PROVISIONING_URL=http://192.168.4.1");
+  Serial.print("PROVISIONING_URL=http://"); Serial.println(WiFi.softAPIP());
 }
 
 bool handshake() {
-  const String backend = preferences.getString("backendUrl", "");
+  if (WiFi.status() != WL_CONNECTED) { Serial.println("ENROLLMENT_REQUIRES_WIFI"); return false; }
+  const String backend = backendUrl();
   const String enrollment = preferences.getString("enrollmentId", "");
   const String token = preferences.getString("bootstrapToken", "");
   if (backend.isEmpty() || enrollment.isEmpty() || token.isEmpty()) { Serial.println("ENROLLMENT_CONFIG_REQUIRED"); return false; }
@@ -345,9 +444,17 @@ bool handshake() {
   const int status = http.POST(payload);
   http.end();
   if (status < 200 || status >= 300) { Serial.printf("ENROLLMENT_HANDSHAKE_FAILED status=%d\n", status); return false; }
+  preferences.putBool("enrolled", true);
+  preferences.putBool("otaArmed", true);
   preferences.remove("bootstrapToken");
+  enrollmentSyncComplete = true;
   Serial.println("ENROLLMENT_HANDSHAKE_OK");
   return true;
+}
+
+void syncEnrollment() {
+  if (preferences.getString("bootstrapToken", "").isEmpty()) autoEnroll();
+  else handshake();
 }
 
 void connectWifi() {
@@ -358,7 +465,7 @@ void connectWifi() {
   Serial.print("WIFI_CONNECT_START ssid="); Serial.println(ssid);
   WiFi.begin(ssid.c_str(), password.c_str());
   const unsigned long started = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) { delay(500); Serial.print('.'); }
+  while (WiFi.status() != WL_CONNECTED && millis() - started < WIFI_CONNECT_TIMEOUT_MS) { delay(500); Serial.print('.'); }
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) { Serial.print("WIFI_CONNECTED ip="); Serial.print(WiFi.localIP()); Serial.print(" mac="); Serial.println(WiFi.macAddress()); }
   else Serial.println("WIFI_FAILED");
@@ -375,24 +482,50 @@ void setup() {
   // Always reconcile enrollment with the backend after Wi-Fi is available.
   // The local NVS flag can survive a DB reset, so gating this call on
   // `enrolled` would leave the ESP silently enrolled against stale data.
-  if (WiFi.status() == WL_CONNECTED) { autoEnroll(); fetchRuntimeConfig(); connectMqtt(); }
+  if (backendUrl().isEmpty()) Serial.println("BACKEND_CONFIG_REQUIRED");
+  else if (WiFi.status() == WL_CONNECTED) { syncEnrollment(); fetchRuntimeConfig(); connectMqtt(); }
+}
+
+void resetBackendConnection() {
+  mqtt.disconnect();
+  runtimeGatewayId = "";
+  runtimeMqttHost = "";
+  runtimeMqttClientId = "";
+  enrollmentSyncComplete = false;
+  preferences.putBool("enrolled", false);
+  preferences.putBool("otaArmed", false);
 }
 
 void loop() {
-  if (WiFi.status() == WL_CONNECTED && millis() - lastConfigPoll >= 10000) { lastConfigPoll = millis(); fetchRuntimeConfig(); }
-  if (!mqtt.connected() && millis() - lastMqttAttempt >= 5000) { lastMqttAttempt = millis(); connectMqtt(); }
+  if (WiFi.status() == WL_CONNECTED && millis() - lastConfigPoll >= CONFIG_POLL_INTERVAL_MS) { lastConfigPoll = millis(); fetchRuntimeConfig(); }
+  if (!mqtt.connected() && millis() - lastMqttAttempt >= MQTT_RECONNECT_INTERVAL_MS) { lastMqttAttempt = millis(); connectMqtt(); }
   mqtt.loop();
-  if (WiFi.status() == WL_CONNECTED && !enrollmentSyncComplete && millis() - lastEnrollmentAttempt >= 10000) { lastEnrollmentAttempt = millis(); autoEnroll(); }
+  if (WiFi.status() == WL_CONNECTED && !enrollmentSyncComplete && !backendUrl().isEmpty() &&
+      millis() - lastEnrollmentAttempt >= ENROLLMENT_RETRY_INTERVAL_MS) {
+    lastEnrollmentAttempt = millis();
+    syncEnrollment();
+  }
   if (provisioningMode) provisioningServer.handleClient();
   while (Serial.available()) {
     const char character = (char)Serial.read();
     if (character == '\n' || character == '\r') {
       if (serialLine.startsWith("WIFI|")) saveWifi(serialLine);
-      else if (serialLine.startsWith("ENROLL|")) saveEnrollment(serialLine);
+      else if (serialLine.startsWith("ENROLL|")) {
+        const String previous = backendUrl();
+        saveEnrollment(serialLine);
+        if (previous != backendUrl()) resetBackendConnection();
+      }
       else if (serialLine == "RESET_WIFI") resetWifi();
       else if (serialLine == "RESET_ENROLLMENT") resetEnrollment();
       else if (serialLine == "START_ENROLL") autoEnroll();
-      else if (serialLine == "STATUS") Serial.printf("MAC=%s CHIP=%s\n", WiFi.macAddress().c_str(), chipId().c_str());
+      else if (serialLine == "ENROLL_VERIFY") handshake();
+      else if (serialLine.startsWith("BACKEND|")) {
+        const String previous = backendUrl();
+        saveBackendCommand(serialLine.substring(8));
+        if (previous != backendUrl()) resetBackendConnection();
+      } else if (serialLine == "BACKEND?") printBackend();
+      else if (serialLine == "STATUS") printStatus();
+      else if (serialLine == "HELP") printHelp();
       serialLine = "";
     } else serialLine += character;
   }
