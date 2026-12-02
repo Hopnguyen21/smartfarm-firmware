@@ -149,7 +149,8 @@ uint8_t actuatorRxLength = 0;
 uint8_t actuatorAttempt = 0;
 unsigned long actuatorWaitStarted = 0;
 
-constexpr size_t TELEMETRY_FRAME_SIZE = 13;
+constexpr size_t LEGACY_TELEMETRY_SIZE = 13;
+constexpr size_t COMPACT_TELEMETRY_SIZE = 7;
 constexpr size_t POLL_RX_BUDGET = 32;
 constexpr unsigned long POLL_RETRY_DELAY_MS = 300;
 constexpr uint8_t MAX_POLL_ATTEMPTS = 2;
@@ -163,7 +164,7 @@ struct PendingNodePoll {
   unsigned long retryScheduledAt = 0;
   uint32_t receivedBytes = 0;
   uint32_t configRevision = 0;
-  uint8_t frame[TELEMETRY_FRAME_SIZE] = {};
+  uint8_t frame[LEGACY_TELEMETRY_SIZE] = {};
   size_t length = 0;
 };
 PendingNodePoll pendingPoll;
@@ -837,6 +838,45 @@ void startNodePoll(const NodeRoute& node) {
   sendNodePollAttempt();
 }
 
+bool matchesTelemetryFrame(const uint8_t* frame, size_t size, uint8_t type) {
+  if (frame[0] != 0xAA || frame[1] != type) return false;
+  const size_t crcOffset = size - 2;
+  const uint16_t crc = (uint16_t(frame[crcOffset]) << 8) | frame[crcOffset + 1];
+  return calculateCRC16(frame, crcOffset) == crc;
+}
+
+void acceptTelemetryFrame(const uint8_t* frame, size_t size) {
+  pendingPoll.active = false;
+  pendingPoll.retryPending = false;
+  if (pendingPoll.configRevision != configRevision) return;
+
+  float soil, temperature, humidity;
+  float ph = NAN;
+  uint8_t battery = 255;
+  if (size == COMPACT_TELEMETRY_SIZE) {
+    const uint32_t readings = (uint32_t(frame[2]) << 16) | (uint32_t(frame[3]) << 8) | frame[4];
+    const uint8_t soilCode = readings >> 17;
+    const uint8_t humidityCode = (readings >> 10) & 0x7F;
+    const uint16_t temperatureCode = readings & 0x3FF;
+    soil = soilCode <= 100 ? float(soilCode) : NAN;
+    humidity = humidityCode <= 100 ? float(humidityCode) : NAN;
+    temperature = temperatureCode == 1023 ? NAN : (int(temperatureCode) - 400) / 10.0f;
+  } else {
+    soil = ((uint16_t(frame[3]) << 8) | frame[4]) / 10.0f;
+    const int16_t temperatureRaw = int16_t((uint16_t(frame[5]) << 8) | frame[6]);
+    const uint16_t humidityRaw = (uint16_t(frame[7]) << 8) | frame[8];
+    const uint16_t phRaw = (uint16_t(frame[9]) << 8) | frame[10];
+    temperature = temperatureRaw == INT16_MIN ? NAN : temperatureRaw / 10.0f;
+    humidity = humidityRaw == UINT16_MAX ? NAN : humidityRaw / 10.0f;
+    ph = phRaw == UINT16_MAX ? NAN : phRaw / 100.0f;
+    battery = frame[2];
+  }
+  Serial.printf("NODE_POLL_OK id=%s attempt=%u elapsedMs=%lu frameBytes=%u\n",
+                pendingPoll.node.hardwareAddress.c_str(), pendingPoll.attempt,
+                millis() - pendingPoll.startedAt, static_cast<unsigned>(size));
+  publishTelemetry(pendingPoll.node, soil, temperature, humidity, ph, battery);
+}
+
 void processNodePoll() {
   if (!pendingPoll.active && !pendingPoll.retryPending) return;
 
@@ -846,29 +886,23 @@ void processNodePoll() {
     Serial.printf("[GW_RX_RAW] 0x%02X\n", byteIn);
     ++pendingPoll.receivedBytes;
     frame[pendingPoll.length++] = byteIn;
-    if (pendingPoll.length < TELEMETRY_FRAME_SIZE) continue;
 
-    const uint16_t actualCrc = (uint16_t(frame[11]) << 8) | frame[12];
-    if (frame[0] != 0xAA || frame[1] != 0x11 || calculateCRC16(frame, 11) != actualCrc) {
-      memmove(frame, frame + 1, TELEMETRY_FRAME_SIZE - 1);
-      --pendingPoll.length;
-      continue;
+    if (pendingPoll.length == LEGACY_TELEMETRY_SIZE &&
+        matchesTelemetryFrame(frame, LEGACY_TELEMETRY_SIZE, 0x11)) {
+      acceptTelemetryFrame(frame, LEGACY_TELEMETRY_SIZE);
+      return;
     }
-
-    pendingPoll.active = false;
-    pendingPoll.retryPending = false;
-    if (pendingPoll.configRevision != configRevision) return;
-    const float soil = ((uint16_t(frame[3]) << 8) | frame[4]) / 10.0f;
-    const int16_t temperatureRaw = int16_t((uint16_t(frame[5]) << 8) | frame[6]);
-    const uint16_t humidityRaw = (uint16_t(frame[7]) << 8) | frame[8];
-    const uint16_t phRaw = (uint16_t(frame[9]) << 8) | frame[10];
-    const float temperature = temperatureRaw == INT16_MIN ? NAN : temperatureRaw / 10.0f;
-    const float humidity = humidityRaw == UINT16_MAX ? NAN : humidityRaw / 10.0f;
-    const float ph = phRaw == UINT16_MAX ? NAN : phRaw / 100.0f;
-    Serial.printf("NODE_POLL_OK id=%s attempt=%u elapsedMs=%lu\n",
-                  pendingPoll.node.hardwareAddress.c_str(), pendingPoll.attempt, millis() - pendingPoll.startedAt);
-    publishTelemetry(pendingPoll.node, soil, temperature, humidity, ph, frame[2]);
-    return;
+    if (pendingPoll.length >= COMPACT_TELEMETRY_SIZE) {
+      const uint8_t* compact = frame + pendingPoll.length - COMPACT_TELEMETRY_SIZE;
+      if (matchesTelemetryFrame(compact, COMPACT_TELEMETRY_SIZE, 0x12)) {
+        acceptTelemetryFrame(compact, COMPACT_TELEMETRY_SIZE);
+        return;
+      }
+    }
+    if (pendingPoll.length == LEGACY_TELEMETRY_SIZE) {
+      memmove(frame, frame + 1, LEGACY_TELEMETRY_SIZE - 1);
+      --pendingPoll.length;
+    }
   }
 
   const unsigned long now = millis();
