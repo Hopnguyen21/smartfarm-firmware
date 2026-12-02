@@ -122,7 +122,7 @@ unsigned long lastMqttAttempt = 0;
 unsigned long lastOtaPoll = 0;
 uint8_t otaApplyFailures = 0;
 unsigned long otaRetryAfter = 0;
-uint8_t currentNodeIndex = 0;
+size_t currentNodeIndex = 0;
 bool enrollmentHandshakeVerified = false;
 bool otaBootWasPending = false;
 static const uint8_t COMMAND_CACHE_SIZE = 16;
@@ -148,6 +148,26 @@ uint8_t actuatorRx[32] = {};
 uint8_t actuatorRxLength = 0;
 uint8_t actuatorAttempt = 0;
 unsigned long actuatorWaitStarted = 0;
+
+constexpr size_t TELEMETRY_FRAME_SIZE = 13;
+constexpr size_t POLL_RX_BUDGET = 32;
+constexpr unsigned long POLL_RETRY_DELAY_MS = 300;
+constexpr uint8_t MAX_POLL_ATTEMPTS = 2;
+struct PendingNodePoll {
+  bool active = false;
+  bool retryPending = false;
+  uint8_t attempt = 0;
+  NodeRoute node;
+  unsigned long startedAt = 0;
+  unsigned long timeoutMs = 0;
+  unsigned long retryScheduledAt = 0;
+  uint32_t receivedBytes = 0;
+  uint32_t configRevision = 0;
+  uint8_t frame[TELEMETRY_FRAME_SIZE] = {};
+  size_t length = 0;
+};
+PendingNodePoll pendingPoll;
+uint32_t configRevision = 0;
 
 bool commandWasCompleted(const String& commandId) {
   if (commandId.isEmpty()) return false;
@@ -609,12 +629,14 @@ bool saveConfig(const String& raw) {
     return false;
   }
   config = std::move(candidate);
+  ++configRevision;
   return true;
 }
 void clearConfig() {
   mqtt.disconnect();
   prefs.remove("config");
   config = GatewayConfig();
+  ++configRevision;
   Serial.println("CONFIG_CLEARED");
 }
 bool saveWifiCommand(const String& command) {
@@ -789,40 +811,79 @@ void publishTelemetry(const NodeRoute& node, float soil, float temperature, floa
   }
   Serial.println();
 }
-void pollNode(const NodeRoute& node) {
-  Serial.print("NODE_POLL address="); Serial.print(node.loraAddress); Serial.print(" id="); Serial.println(node.hardwareAddress);
+void sendNodePollAttempt() {
+  const NodeRoute& node = pendingPoll.node;
+  ++pendingPoll.attempt;
+  Serial.printf("NODE_POLL address=%u id=%s attempt=%u\n",
+                node.loraAddress, node.hardwareAddress.c_str(), pendingPoll.attempt);
   uint8_t request[4] = {0xAA, 0x10, 0, 0};
-  uint16_t crc = calculateCRC16(request, 2); request[2] = crc >> 8; request[3] = crc & 0xFF;
-  // Preserve unsolicited node heartbeats for the receive parser.
+  const uint16_t crc = calculateCRC16(request, 2);
+  request[2] = crc >> 8;
+  request[3] = crc & 0xFF;
+
+  pendingPoll.length = 0;
+  pendingPoll.receivedBytes = 0;
+  pendingPoll.retryPending = false;
   sendE32Frame(node.loraAddress, request, sizeof(request));
-  uint8_t buffer[80] = {}; uint8_t length = 0; unsigned long start = millis();
-  while (millis() - start < static_cast<unsigned long>(config.telemetryResponseTimeoutMs)) {
-    while (e32Serial.available() && length < sizeof(buffer)) {
-      uint8_t byteIn = e32Serial.read();
-      Serial.printf("[GW_RX_RAW] 0x%02X\n", byteIn);
-      buffer[length] = byteIn;
-      length++;
-    }
-    for (uint8_t i = 0; i + 13 <= length; i++) {
-      if (buffer[i] != 0xAA || buffer[i + 1] != 0x11) continue;
-      uint16_t expected = calculateCRC16(&buffer[i], 11);
-      uint16_t actual = ((uint16_t)buffer[i + 11] << 8) | buffer[i + 12];
-      if (expected != actual) continue;
-      float soil = (((uint16_t)buffer[i + 3] << 8) | buffer[i + 4]) / 10.0f;
-      const int16_t temperatureRaw = (int16_t)(((uint16_t)buffer[i + 5] << 8) | buffer[i + 6]);
-      const uint16_t humidityRaw = ((uint16_t)buffer[i + 7] << 8) | buffer[i + 8];
-      const uint16_t phRaw = ((uint16_t)buffer[i + 9] << 8) | buffer[i + 10];
-      float temperature = temperatureRaw == (int16_t)-32768 ? NAN : temperatureRaw / 10.0f;
-      float humidity = humidityRaw == 0xFFFF ? NAN : humidityRaw / 10.0f;
-      float ph = phRaw == 0xFFFF ? NAN : phRaw / 100.0f;
-      Serial.print("NODE_POLL_OK id="); Serial.println(node.hardwareAddress);
-      publishTelemetry(node, soil, temperature, humidity, ph, buffer[i + 2]);
-      return;
-    }
-    delay(5);
-  }
-  Serial.print("NODE_POLL_TIMEOUT id="); Serial.println(node.hardwareAddress);
+  pendingPoll.startedAt = millis();
+  pendingPoll.active = true;
 }
+
+void startNodePoll(const NodeRoute& node) {
+  pendingPoll.node = node;
+  pendingPoll.attempt = 0;
+  pendingPoll.timeoutMs = config.telemetryResponseTimeoutMs;
+  pendingPoll.configRevision = configRevision;
+  sendNodePollAttempt();
+}
+
+void processNodePoll() {
+  if (!pendingPoll.active && !pendingPoll.retryPending) return;
+
+  uint8_t* frame = pendingPoll.frame;
+  for (size_t count = 0; count < POLL_RX_BUDGET && e32Serial.available(); ++count) {
+    const uint8_t byteIn = e32Serial.read();
+    Serial.printf("[GW_RX_RAW] 0x%02X\n", byteIn);
+    ++pendingPoll.receivedBytes;
+    frame[pendingPoll.length++] = byteIn;
+    if (pendingPoll.length < TELEMETRY_FRAME_SIZE) continue;
+
+    const uint16_t actualCrc = (uint16_t(frame[11]) << 8) | frame[12];
+    if (frame[0] != 0xAA || frame[1] != 0x11 || calculateCRC16(frame, 11) != actualCrc) {
+      memmove(frame, frame + 1, TELEMETRY_FRAME_SIZE - 1);
+      --pendingPoll.length;
+      continue;
+    }
+
+    pendingPoll.active = false;
+    pendingPoll.retryPending = false;
+    if (pendingPoll.configRevision != configRevision) return;
+    const float soil = ((uint16_t(frame[3]) << 8) | frame[4]) / 10.0f;
+    const int16_t temperatureRaw = int16_t((uint16_t(frame[5]) << 8) | frame[6]);
+    const uint16_t humidityRaw = (uint16_t(frame[7]) << 8) | frame[8];
+    const uint16_t phRaw = (uint16_t(frame[9]) << 8) | frame[10];
+    const float temperature = temperatureRaw == INT16_MIN ? NAN : temperatureRaw / 10.0f;
+    const float humidity = humidityRaw == UINT16_MAX ? NAN : humidityRaw / 10.0f;
+    const float ph = phRaw == UINT16_MAX ? NAN : phRaw / 100.0f;
+    Serial.printf("NODE_POLL_OK id=%s attempt=%u elapsedMs=%lu\n",
+                  pendingPoll.node.hardwareAddress.c_str(), pendingPoll.attempt, millis() - pendingPoll.startedAt);
+    publishTelemetry(pendingPoll.node, soil, temperature, humidity, ph, frame[2]);
+    return;
+  }
+
+  const unsigned long now = millis();
+  if (pendingPoll.active && now - pendingPoll.startedAt >= pendingPoll.timeoutMs) {
+    pendingPoll.active = false;
+    const bool retry = pendingPoll.attempt < MAX_POLL_ATTEMPTS && pendingPoll.configRevision == configRevision;
+    pendingPoll.retryPending = retry;
+    pendingPoll.retryScheduledAt = now;
+    Serial.printf("%s id=%s attempt=%u rxBytes=%lu elapsedMs=%lu\n",
+                  retry ? "NODE_POLL_RETRY_PENDING" : "NODE_POLL_TIMEOUT",
+                  pendingPoll.node.hardwareAddress.c_str(), pendingPoll.attempt,
+                  static_cast<unsigned long>(pendingPoll.receivedBytes), now - pendingPoll.startedAt);
+  }
+}
+
 void setup() {
   Serial.setRxBufferSize(4096);
   Serial.begin(115200); delay(500);
@@ -924,11 +985,28 @@ void loop() {
   }
   mqtt.loop();
   flushFeedbackQueue();
+  processNodePoll();
+
+  // A poll response has no node ID. Let the current exchange finish before
+  // giving the radio to backend commands, and start no new poll ahead of them.
+  if (pendingPoll.active) return;
+  if (pendingPoll.retryPending &&
+      (actuatorQueueCount || pendingPoll.configRevision != configRevision)) {
+    pendingPoll.retryPending = false;
+    Serial.printf("NODE_POLL_RETRY_SKIPPED id=%s reason=%s\n",
+                  pendingPoll.node.hardwareAddress.c_str(),
+                  actuatorQueueCount ? "ACTUATOR_QUEUED" : "CONFIG_CHANGED");
+  }
   processActuatorQueue();
+  if (pendingPoll.retryPending) {
+    // Allow a late reply during the short gap before resending to the same node.
+    if (millis() - pendingPoll.retryScheduledAt >= POLL_RETRY_DELAY_MS) sendNodePollAttempt();
+    return;
+  }
   const unsigned long pollIntervalMs = (unsigned long)max(1, config.pollingIntervalSeconds) * 1000UL;
   if (!actuatorActive && actuatorQueueCount == 0 && millis() - lastPublish > pollIntervalMs && !config.nodes.empty()) {
     lastPublish = millis();
     if (currentNodeIndex >= config.nodes.size()) currentNodeIndex = 0;
-    pollNode(config.nodes[currentNodeIndex++]);
+    startNodePoll(config.nodes[currentNodeIndex++]);
   }
 }

@@ -37,6 +37,7 @@
 const uint8_t LORA_NETWORK_ID = 0x11;              // Khớp với Gateway Network ID!
 const uint8_t LORA_CHANNEL    = 0x1A;              // 0x1A = 436.0 MHz (Khớp với Gateway)
 // Cấu hình cố định chạy duy nhất Node 1
+const unsigned long TELEMETRY_TURNAROUND_MS = 150;
 const uint8_t MY_NODE_ADDRESS = 101;              
 const char* HARDWARE_ADDRESS  = "NODE-01";
 // --- 2.2 Sơ đồ chân theo bảng đấu nối mới ---
@@ -269,7 +270,9 @@ void sendTelemetryResponse(float soil, float temp, float hum, float ph, uint8_t 
   // Telemetry Payload (13 bytes):
   // [0xAA] [0x11] [Bat] [Soil_H] [Soil_L] [Temp_H] [Temp_L] [Hum_H] [Hum_L] [pH_H] [pH_L] [CRC_H] [CRC_L]
   // Missing temperature = -32768; missing humidity/pH = 0xFFFF; battery 0xFF.
-  uint8_t payload[13];
+  // E32 fixed-transmission prefix followed by the telemetry frame.
+  uint8_t frame[3 + 13] = {LORA_NETWORK_ID, 0x00, LORA_CHANNEL};
+  uint8_t* payload = frame + 3;
   payload[0]  = 0xAA;
   payload[1]  = 0x11; // FRAME_TELEMETRY
   payload[2]  = bat;
@@ -284,14 +287,19 @@ void sendTelemetryResponse(float soil, float temp, float hum, float ph, uint8_t 
   uint16_t crc = calculateCRC16(payload, 11);
   payload[11] = (uint8_t)(crc >> 8);
   payload[12] = (uint8_t)(crc & 0xFF);
-  waitE32Ready();
-  // Gửi đích danh Gateway: [NetworkId, 0x00, Channel]
-  e32Serial.write(LORA_NETWORK_ID);
-  e32Serial.write((uint8_t)0x00);        // Gateway 0x00
-  e32Serial.write(LORA_CHANNEL);
-  e32Serial.write(payload, sizeof(payload));
+  // Give the radio time to switch from poll reception to telemetry transmit.
+  delay(TELEMETRY_TURNAROUND_MS);
+  const size_t written = e32Serial.write(frame, sizeof(frame));
   e32Serial.flush();
-  Serial.println(F("[LORA TX] Da gui Telemetry ve Gateway!"));
+  Serial.print(F("[LORA TX] TELEMETRY uartBytes="));
+  Serial.print(written);
+  Serial.print(F(" payload="));
+  for (size_t i = 3; i < sizeof(frame); ++i) {
+    if (i > 3) Serial.print(' ');
+    if (frame[i] < 0x10) Serial.print('0');
+    Serial.print(frame[i], HEX);
+  }
+  Serial.println();
 }
 // --- Khởi tạo Arduino ---
 void setup() {
