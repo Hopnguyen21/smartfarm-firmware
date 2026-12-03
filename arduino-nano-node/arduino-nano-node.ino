@@ -246,10 +246,13 @@ void updateSensorReadingsBackground() {
   }
 }
 // --- 3.8 Lấy dữ liệu cảm biến (Phản hồi tức thì, không bị block thời gian) ---
-void acquireSensorReadings(float &soil, float &temp, float &hum) {
+void acquireSensorReadings(float &soil, float &temp, float &hum, float &ph, uint8_t &bat) {
   soil = g_lastSoil;
   temp = g_lastTemp;
-  hum = g_lastHum;
+  hum  = g_lastHum;
+  // Nano firmware does not include a pH probe or battery gauge.
+  ph   = NAN;
+  bat  = 255; // 255 means unavailable in the wire protocol.
   Serial.print(F("[CAM BIEN] Dat: "));
   if (isnan(soil)) Serial.print(F("N/A")); else Serial.print(soil, 1);
   Serial.print(F("% | Nhiet do: "));
@@ -259,27 +262,31 @@ void acquireSensorReadings(float &soil, float &temp, float &hum) {
   Serial.println(F("%"));
 }
 // --- 3.9 Gửi gói Telemetry về Gateway qua LoRa ---
-void sendTelemetryResponse(float soil, float temp, float hum) {
-  // AA 12 | soil:7, humidity:7, temperature:10 | CRC16 (big-endian).
-  // Humidity codes above 100 and temperature code 1023 mean unavailable.
-  // Temperature codes 0..1022 represent -40.0..62.2 degrees Celsius.
-  constexpr size_t E32_HEADER_SIZE = 3;
-  constexpr size_t COMPACT_CRC_OFFSET = 5;
-  const uint8_t soilCode = soil >= 0 && soil <= 100 ? uint8_t(roundf(soil)) : 127;
-  const uint8_t humidityCode = hum >= 0 && hum <= 100 ? uint8_t(roundf(hum)) : 127;
-  const uint16_t temperatureCode = temp >= -40.0f && temp <= 62.2f
-      ? uint16_t(roundf(temp * 10.0f) + 400.0f) : 1023;
-  const uint32_t readings = (uint32_t(soilCode) << 17) |
-                            (uint32_t(humidityCode) << 10) | temperatureCode;
-
-  uint8_t frame[10] = {LORA_NETWORK_ID, 0x00, LORA_CHANNEL, 0xAA, 0x12};
-  uint8_t* payload = frame + E32_HEADER_SIZE;
-  payload[2] = uint8_t(readings >> 16);
-  payload[3] = uint8_t(readings >> 8);
-  payload[4] = uint8_t(readings);
-  const uint16_t crc = calculateCRC16(payload, COMPACT_CRC_OFFSET);
-  payload[5] = uint8_t(crc >> 8);
-  payload[6] = uint8_t(crc);
+void sendTelemetryResponse(float soil, float temp, float hum, float ph, uint8_t bat) {
+  uint16_t soilInt = (uint16_t)(soil * 10.0f);
+  int16_t  tempInt = isnan(temp) ? (int16_t)-32768 : (int16_t)(temp * 10.0f);
+  uint16_t humInt  = isnan(hum) ? (uint16_t)0xFFFF : (uint16_t)(hum * 10.0f);
+  uint16_t phInt   = isnan(ph) ? (uint16_t)0xFFFF : (uint16_t)(ph * 100.0f);
+  // Telemetry Payload (13 bytes):
+  // [0xAA] [0x11] [Bat] [Soil_H] [Soil_L] [Temp_H] [Temp_L] [Hum_H] [Hum_L] [pH_H] [pH_L] [CRC_H] [CRC_L]
+  // Missing temperature = -32768; missing humidity/pH = 0xFFFF; battery 0xFF.
+  // E32 fixed-transmission prefix followed by the telemetry frame.
+  uint8_t frame[3 + 13] = {LORA_NETWORK_ID, 0x00, LORA_CHANNEL};
+  uint8_t* payload = frame + 3;
+  payload[0]  = 0xAA;
+  payload[1]  = 0x11; // FRAME_TELEMETRY
+  payload[2]  = bat;
+  payload[3]  = (uint8_t)(soilInt >> 8);
+  payload[4]  = (uint8_t)(soilInt & 0xFF);
+  payload[5]  = (uint8_t)(tempInt >> 8);
+  payload[6]  = (uint8_t)(tempInt & 0xFF);
+  payload[7]  = (uint8_t)(humInt >> 8);
+  payload[8]  = (uint8_t)(humInt & 0xFF);
+  payload[9]  = (uint8_t)(phInt >> 8);
+  payload[10] = (uint8_t)(phInt & 0xFF);
+  uint16_t crc = calculateCRC16(payload, 11);
+  payload[11] = (uint8_t)(crc >> 8);
+  payload[12] = (uint8_t)(crc & 0xFF);
   // Give the radio time to switch from poll reception to telemetry transmit.
   delay(TELEMETRY_TURNAROUND_MS);
   const size_t written = e32Serial.write(frame, sizeof(frame));
@@ -287,8 +294,8 @@ void sendTelemetryResponse(float soil, float temp, float hum) {
   Serial.print(F("[LORA TX] TELEMETRY uartBytes="));
   Serial.print(written);
   Serial.print(F(" payload="));
-  for (size_t i = E32_HEADER_SIZE; i < sizeof(frame); ++i) {
-    if (i > E32_HEADER_SIZE) Serial.print(' ');
+  for (size_t i = 3; i < sizeof(frame); ++i) {
+    if (i > 3) Serial.print(' ');
     if (frame[i] < 0x10) Serial.print('0');
     Serial.print(frame[i], HEX);
   }
@@ -364,9 +371,10 @@ void loop() {
             uint16_t packetCrc = ((uint16_t)crcH << 8) | crcL;
             if (expectedCrc == packetCrc) {
               Serial.println(F("[LORA RX] Lenh POLL hop le -> Dang gui Telemetry..."));
-              float soil, temp, hum;
-              acquireSensorReadings(soil, temp, hum);
-              sendTelemetryResponse(soil, temp, hum);
+              float soil, temp, hum, ph;
+              uint8_t bat;
+              acquireSensorReadings(soil, temp, hum, ph, bat);
+              sendTelemetryResponse(soil, temp, hum, ph, bat);
             } else {
               Serial.println(F("[LORA RX] Sai CRC lenh POLL!"));
             }

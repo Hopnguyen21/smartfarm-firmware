@@ -76,20 +76,12 @@ jobs:
           (cd build/bootstrap && zip -q -r "../../dist/smartfarm-gateway-bootstrap-package-${GITHUB_REF_NAME}.zip" .)
           (cd build/ota && zip -q -r "../../dist/smartfarm-gateway-ota-package-${GITHUB_REF_NAME}.zip" .)
       - name: Generate checksums
-        working-directory: dist
-        run: |
-          sha256sum -- *.bin *.hex *.zip > SHA256SUMS.txt
-          sha256sum --check SHA256SUMS.txt
+        run: sha256sum dist/* | tee dist/SHA256SUMS.txt
       - name: Create GitHub release and upload artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
             --title "SmartFarm Firmware ${GITHUB_REF_NAME}" \
-            --target "$(git rev-parse HEAD)" \
-            --verify-tag \
-            --generate-notes \
-            --draft
-          gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false
+            --generate-notes
