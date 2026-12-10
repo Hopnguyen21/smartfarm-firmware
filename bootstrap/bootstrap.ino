@@ -42,7 +42,7 @@ unsigned long lastMqttAttempt = 0;
 #include "version.h"
 #endif
 #ifndef SMARTFARM_FIRMWARE_VERSION
-#define SMARTFARM_FIRMWARE_VERSION "1.1.4"
+#define SMARTFARM_FIRMWARE_VERSION "1.0.0"
 #endif
 const char* BOOTSTRAP_FIRMWARE_VERSION = SMARTFARM_FIRMWARE_VERSION;
 constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 20000;
